@@ -3,11 +3,15 @@ import { encodeSseEvent } from "@/lib/chat/events";
 import { CHAT_LIMITS, type ChatError, type ChatStreamEvent } from "@/lib/chat/types";
 import { parseChatRequest } from "@/lib/chat/turns";
 import { streamGeminiChat } from "@/lib/gemini/stream-chat";
+import { currentUser } from "@/lib/auth/user";
 
 const TIMEOUT_MS = 120_000;
 const TIMEOUT_MESSAGE = "응답 시간이 너무 길어 중단했습니다. 다시 시도해 주세요.";
 
 export async function POST(request: Request) {
+  const user = await currentUser();
+  if (!user) return jsonError(chatError("UNAUTHORIZED", "로그인한 뒤에 대화를 보낼 수 있습니다."), 401);
+
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.includes("application/json")) {
     return jsonError(chatError("INVALID_REQUEST"), 400);

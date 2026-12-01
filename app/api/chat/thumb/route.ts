@@ -1,4 +1,5 @@
 import { connection } from "next/server";
+import { currentUser } from "@/lib/auth/user";
 
 const UA = "ai-chat-app/0.1 (localhost; place thumbnails)";
 const QUERY = /^[\p{L}\p{N}][\p{L}\p{N}\s.'’&,()-]{0,119}$/u;
@@ -7,6 +8,8 @@ const cache = new Map<string, string | null>();
 
 export async function GET(request: Request) {
   await connection();
+  const user = await currentUser();
+  if (!user) return Response.json({ src: null }, { status: 401, headers: { "Cache-Control": "no-store" } });
   const query = new URL(request.url).searchParams.get("q")?.trim() ?? "";
   if (!QUERY.test(query)) return Response.json({ src: null });
 

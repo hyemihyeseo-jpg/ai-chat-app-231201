@@ -41,6 +41,7 @@ export type ChatTurn = {
 
 export type ChatSession = {
   id: string;
+  title: string;
   updatedAt: string;
   messages: ChatMessage[];
 };

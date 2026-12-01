@@ -3,12 +3,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { chatError } from "@/lib/chat/errors";
 import { messageFromDraft } from "@/lib/chat/draft";
-import { loadSession, saveSession } from "@/lib/chat/storage";
+import { loadRoom, saveRoom } from "@/lib/chat/storage";
 import { streamChat } from "@/lib/chat/stream-client";
-import { createEmptySession, createMessage, selectTurns, trimMessages } from "@/lib/chat/turns";
+import { titleFromMessages } from "@/lib/chat/title";
+import { createMessage, selectTurns, trimMessages } from "@/lib/chat/turns";
 import type { ChatImage, ChatMessage, ChatSession, ChatTurn } from "@/lib/chat/types";
 
-export function useChat() {
+export function useChat(roomId: string | null, onSaved?: (session: ChatSession) => void) {
   const [session, setSession] = useState<ChatSession | null>(null);
   const [draft, setDraft] = useState("");
   const [storageError, setStorageError] = useState(false);
@@ -18,10 +19,21 @@ export function useChat() {
   const mountedRef = useRef(false);
   const persistRef = useRef(false);
   const skipSaveRef = useRef(true);
+  const saveGenRef = useRef(0);
+  const onSavedRef = useRef(onSaved);
+
+  useEffect(() => {
+    onSavedRef.current = onSaved;
+  }, [onSaved]);
 
   const commit = useCallback((next: ChatSession | null) => {
     sessionRef.current = next;
     if (mountedRef.current) setSession(next);
+  }, []);
+
+  const remember = useCallback((saved: ChatSession, ok: boolean) => {
+    if (mountedRef.current) setStorageError(!ok);
+    if (ok) onSavedRef.current?.(saved);
   }, []);
 
   const patchMessage = useCallback(
@@ -41,19 +53,38 @@ export function useChat() {
 
   useEffect(() => {
     mountedRef.current = true;
-    let cancel = false;
-    void loadSession().then((loaded) => {
-      if (cancel) return;
-      persistRef.current = !loaded.failed;
-      if (loaded.failed) setStorageError(true);
-      commit(loaded.session ?? createEmptySession());
-    });
     return () => {
-      cancel = true;
       mountedRef.current = false;
       abortRef.current?.abort();
     };
-  }, [commit]);
+  }, []);
+
+  useEffect(() => {
+    if (!roomId) {
+      persistRef.current = false;
+      commit(null);
+      return;
+    }
+
+    let cancel = false;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    skipSaveRef.current = true;
+    persistRef.current = false;
+    commit(null);
+    void loadRoom(roomId).then((loaded) => {
+      if (cancel) return;
+      persistRef.current = !loaded.failed && loaded.session !== null;
+      if (mountedRef.current) setStorageError(loaded.failed || loaded.session === null);
+      commit(loaded.session);
+    });
+
+    return () => {
+      cancel = true;
+      const current = sessionRef.current;
+      if (current && current.id === roomId && persistRef.current) void saveRoom(settle(current), true);
+    };
+  }, [commit, roomId]);
 
   useEffect(() => {
     if (!session || !persistRef.current) return;
@@ -61,17 +92,17 @@ export function useChat() {
       skipSaveRef.current = false;
       return;
     }
+    const generation = saveGenRef.current;
     const timer = window.setTimeout(() => {
-      void saveSession(session).then((ok) => {
-        if (mountedRef.current) setStorageError(!ok);
-      });
+      if (generation !== saveGenRef.current || !persistRef.current) return;
+      void saveRoom(session).then((ok) => remember(session, ok));
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [session]);
+  }, [remember, session]);
 
   useEffect(() => {
     const flush = () => {
-      if (persistRef.current && sessionRef.current) void saveSession(sessionRef.current, true);
+      if (persistRef.current && sessionRef.current) void saveRoom(settle(sessionRef.current), true);
     };
     window.addEventListener("pagehide", flush);
     return () => {
@@ -88,13 +119,12 @@ export function useChat() {
     (id: string, patch: Partial<ChatMessage>, text: string) => {
       patchMessage(id, patch);
       if (persistRef.current && sessionRef.current) {
-        void saveSession(sessionRef.current).then((ok) => {
-          if (mountedRef.current) setStorageError(!ok);
-        });
+        const saved = sessionRef.current;
+        void saveRoom(saved).then((ok) => remember(saved, ok));
       }
       announce(text);
     },
-    [announce, patchMessage],
+    [announce, patchMessage, remember],
   );
 
   const run = useCallback(
@@ -168,7 +198,12 @@ export function useChat() {
 
     const user = createMessage("user", interpreted.content, "complete");
     const messages = trimMessages([...current.messages, user]);
-    const next = { ...current, updatedAt: new Date().toISOString(), messages };
+    const next = {
+      ...current,
+      title: titleFromMessages(messages, current.title),
+      updatedAt: new Date().toISOString(),
+      messages,
+    };
     commit(next);
     setDraft("");
 
@@ -209,16 +244,20 @@ export function useChat() {
     [commit, run],
   );
 
-  const clear = useCallback(() => {
-    const current = sessionRef.current;
-    if (!current) return;
-    if (current.messages.length > 0 && !window.confirm("저장된 대화를 지울까요?")) return;
-
+  const release = useCallback(() => {
+    saveGenRef.current += 1;
+    persistRef.current = false;
     abortRef.current?.abort();
-    commit(createEmptySession());
-    setDraft("");
-    announce("");
-  }, [announce, commit]);
+  }, []);
+
+  const setTitle = useCallback(
+    (title: string) => {
+      const current = sessionRef.current;
+      if (!current) return;
+      commit({ ...current, title, updatedAt: new Date().toISOString() });
+    },
+    [commit],
+  );
 
   return {
     ready: session !== null,
@@ -231,6 +270,16 @@ export function useChat() {
     send,
     stop,
     retry,
-    clear,
+    release,
+    setTitle,
+  };
+}
+
+function settle(session: ChatSession): ChatSession {
+  return {
+    ...session,
+    messages: session.messages.map((message) =>
+      message.status === "streaming" ? { ...message, status: "cancelled" } : message,
+    ),
   };
 }

@@ -1,4 +1,5 @@
 import { chatError, isChatError } from "@/lib/chat/errors";
+import { DEFAULT_ROOM_TITLE } from "@/lib/chat/title";
 import {
   CHAT_LIMITS,
   type ChatError,
@@ -12,6 +13,7 @@ import {
 export function createEmptySession(): ChatSession {
   return {
     id: crypto.randomUUID(),
+    title: DEFAULT_ROOM_TITLE,
     updatedAt: new Date().toISOString(),
     messages: [],
   };

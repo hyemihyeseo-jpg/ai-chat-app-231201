@@ -1,4 +1,6 @@
 import { CHAT_LIMITS, type ChatImage, type ChatMessage, type ChatSession } from "@/lib/chat/types";
+import { DEFAULT_ROOM_TITLE, normalizeTitle } from "@/lib/chat/title";
+import type { RoomRecord } from "@/lib/chat/rooms-db";
 import { isStoredMessage, reviveMessage } from "@/lib/chat/turns";
 import { isRenderableImage } from "@/lib/inspector/result-view";
 import { readJson, writeJson } from "@/lib/storage/remote";
@@ -6,31 +8,52 @@ import { readJson, writeJson } from "@/lib/storage/remote";
 export const SESSION_STORAGE_KEY = "ai-chat-app:session";
 
 const STORAGE_BUDGET = 4_500_000;
-const SESSION_URL = "/api/chat/session";
 
-export async function loadSession(): Promise<{ session: ChatSession | null; failed: boolean }> {
-  const local = readLocalSession();
-  const remote = await readJson(SESSION_URL);
-  if (!remote.ok) return { session: local, failed: true };
-
+export async function loadRoom(roomId: string): Promise<{ session: ChatSession | null; failed: boolean }> {
+  const remote = await readJson(`/api/chat/rooms/${roomId}`);
+  if (!remote.ok) return { session: null, failed: true };
   const record = isRecord(remote.value) ? remote.value.session : null;
-  const remoteSession = record == null ? null : parseSession(record);
-  if (hasMessages(remoteSession)) {
-    clearLocalSession();
-    return { session: remoteSession, failed: false };
-  }
-  if (hasMessages(local)) {
-    const saved = await saveSession(local);
-    if (saved) clearLocalSession();
-    return { session: local, failed: !saved };
-  }
-
-  clearLocalSession();
-  return { session: remoteSession, failed: false };
+  return { session: record == null ? null : parseSession(record), failed: false };
 }
 
-export async function saveSession(session: ChatSession, keepalive = false): Promise<boolean> {
-  return writeJson(SESSION_URL, serializeSession(session), keepalive);
+export async function saveRoom(session: ChatSession, keepalive = false): Promise<boolean> {
+  return writeJson(`/api/chat/rooms/${session.id}`, serializeSession(session), keepalive);
+}
+
+export async function listRooms(): Promise<{ ok: true; rooms: RoomRecord[] } | { ok: false }> {
+  const remote = await readJson("/api/chat/rooms");
+  if (!remote.ok || !isRecord(remote.value) || !Array.isArray(remote.value.rooms)) return { ok: false };
+  const rooms = remote.value.rooms.map(parseRoom).filter((room): room is RoomRecord => room !== null);
+  return { ok: true, rooms };
+}
+
+export async function createRoom(): Promise<{ ok: true; room: RoomRecord } | { ok: false; error: string }> {
+  const remote = await sendJson("/api/chat/rooms", "POST");
+  if (!remote.ok || !isRecord(remote.value)) {
+    return { ok: false, error: readError(remote.value) };
+  }
+  const room = parseRoom(remote.value.room);
+  if (!room) return { ok: false, error: "새 대화를 만들지 못했습니다." };
+  return { ok: true, room };
+}
+
+export async function renameRoom(roomId: string, title: string): Promise<RoomRecord | null> {
+  const remote = await sendJson(`/api/chat/rooms/${roomId}`, "PATCH", { title });
+  if (!remote.ok || !isRecord(remote.value)) return null;
+  return parseRoom(remote.value.room);
+}
+
+export async function deleteRoom(roomId: string): Promise<boolean> {
+  const remote = await sendJson(`/api/chat/rooms/${roomId}`, "DELETE");
+  return remote.ok;
+}
+
+export function clearLegacySession(): void {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Shared browsers should not keep the old anonymous copy.
+  }
 }
 
 export function parseSession(value: unknown): ChatSession | null {
@@ -46,33 +69,48 @@ export function parseSession(value: unknown): ChatSession | null {
       const images = readStoredImages((message as { images?: unknown }).images);
       return images.length > 0 ? { ...revived, images } : revived;
     });
-  return { id: value.id, updatedAt: value.updatedAt, messages };
+  return { id: value.id, title: normalizeTitle(value.title) ?? DEFAULT_ROOM_TITLE, updatedAt: value.updatedAt, messages };
 }
 
-export function serializeSession(session: ChatSession): { id: string; updatedAt: string; messages: ChatMessage[] } {
+export function serializeSession(session: ChatSession): ChatSession {
   const messages = session.messages.slice(-CHAT_LIMITS.maxStoredMessages).map(storedMessage);
-  return { id: session.id, updatedAt: session.updatedAt, messages: fitImages(messages) };
+  return {
+    id: session.id,
+    title: normalizeTitle(session.title) ?? DEFAULT_ROOM_TITLE,
+    updatedAt: session.updatedAt,
+    messages: fitImages(messages),
+  };
 }
 
-function hasMessages(session: ChatSession | null): session is ChatSession {
-  return session !== null && session.messages.length > 0;
+function parseRoom(value: unknown): RoomRecord | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== "string" || typeof value.updatedAt !== "string") return null;
+  const title = normalizeTitle(value.title);
+  if (!title) return null;
+  return { id: value.id, title, updatedAt: value.updatedAt };
 }
 
-function readLocalSession(): ChatSession | null {
+function readError(value: unknown): string {
+  if (isRecord(value) && typeof value.error === "string" && value.error.length > 0) return value.error;
+  return "새 대화를 만들지 못했습니다.";
+}
+
+async function sendJson(
+  url: string,
+  method: "POST" | "PATCH" | "DELETE",
+  body?: unknown,
+): Promise<{ ok: boolean; value: unknown }> {
   try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    return parseSession(JSON.parse(raw) as unknown);
+    const response = await fetch(url, {
+      method,
+      headers: body === undefined ? undefined : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
+    const value = await response.json().catch(() => null);
+    return { ok: response.ok, value };
   } catch {
-    return null;
-  }
-}
-
-function clearLocalSession(): void {
-  try {
-    localStorage.removeItem(SESSION_STORAGE_KEY);
-  } catch {
-    // The browser copy is only a migration source.
+    return { ok: false, value: null };
   }
 }
 
